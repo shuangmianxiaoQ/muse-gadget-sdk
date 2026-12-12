@@ -31,6 +31,12 @@ CONFIG_IDF_TARGET="esp32s3"
 CONFIG_MUSE_DEVICE_MODEL_ID="muse-gadget-waveshare-s3-216"
 CONFIG_MUSE_DEVICE_MODEL_NAME="Waveshare ESP32-S3-Touch-AMOLED-2.16"
 CONFIG_MUSE_BOARD_WAVESHARE_S3_216=y
+
+# Unifont fallback for CJK captions and call subtitles (about 1.2 MB of flash).
+CONFIG_MUSE_CJK_FONT=y
+# Tap the talk button for a live call, or hold it for a voice note.
+CONFIG_MUSE_REALTIME_VOICE=y
+
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y

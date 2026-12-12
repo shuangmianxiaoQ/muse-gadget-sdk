@@ -43,7 +43,7 @@ void muse_mic_ring_init(int width, int height, bool round, int corner_px)
 {
     s_ring_w = width;
     s_ring_h = height;
-    s_ring_px = muse_mic_ring_width(width, height);
+    s_ring_px = 0;   /* disabled: hide mic capture red ring */
     s_ring_round = round;
     muse_mic_ring_set_corner(corner_px);
 }
