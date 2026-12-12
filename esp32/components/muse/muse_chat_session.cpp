@@ -26,8 +26,8 @@
  *   2. POST /chat/stream with the transcript. The reply arrives as events on
  *      the connection's long-lived POST /chat/subscribe stream: one or more
  *      assistant messages, each delta.message_start / text_append / message_done.
- *   3. Each finished message is shown at reading pace (see start_tts to
- *      speak it with a TTS API of your own; Muse doesn't speak gadget replies).
+ *   3. Each finished message is spoken by optional Fish TTS, or shown at
+ *      reading pace when TTS is disabled/unavailable.
  * A turn has no explicit end event; it settles once every
  * message is done and nothing has arrived for a few seconds.
  *
@@ -87,6 +87,9 @@ extern "C" {
 #include "muse_chat_priv.h"
 #include "muse_options.h"
 #include "sdkconfig.h"
+#if CONFIG_MUSE_FISH_TTS
+#include "muse_fish_tts.h"
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call_priv.h"
 #endif
@@ -136,8 +139,8 @@ static const char *TAG = "muse_chat_session";
 static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP3 buffer empty");
 #define EV_TEXT 72
 #define CAPTION_TEXT 1024                  /* a message's text, for captions timed to its speech */
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
-#define TEXT_MAX (32 * 1024)               /* the whole reply, kept for later review, in PSRAM */
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY || CONFIG_MUSE_FISH_TTS
+#define TEXT_MAX (32 * 1024)               /* reply text in PSRAM, for review or speech */
 #else
 #define TEXT_MAX CAPTION_TEXT
 #endif
@@ -338,6 +341,12 @@ struct turn_t {
     resampler_t down;
     int kbps;
     int down_rate;
+#if CONFIG_MUSE_FISH_TTS
+    size_t fish_next;         /* next UTF-8 byte to synthesize in the active message */
+    bool fish_failed;
+    bool fish_buffered;       /* start/restart playback with two seconds buffered */
+    int64_t fish_started_us, fish_elapsed_us;
+#endif
     bool detached;           /* the reply is slow: a notice is said, the turn ends, the reply starts another */
     bool incoming;           /* plays a reply to a request that outlived its turn */
 #if CONFIG_MUSE_PHOTO_NOTES
@@ -1351,6 +1360,9 @@ static void turn_finish(void)
                             "Check the Muse app before answering again.");
         s_option_sending = false;
     }
+#if CONFIG_MUSE_FISH_TTS
+    muse_fish_tts_cancel();
+#endif
     turn_reset_streams();
     s_turn.phase = P_IDLE;
     s_turn.dict_id = s_turn.chat_id = 0;
@@ -1399,7 +1411,12 @@ static void turn_done(bool complete)
         muse_state_set_caption("%s", "");
     }
 #endif
+#if CONFIG_MUSE_FISH_TTS
+    emit(MUSE_HATCH_EV_DONE, s_turn.fish_failed ? "VOICE UNAVAILABLE - TEXT ONLY"
+                                              : complete ? nullptr : "REPLY INCOMPLETE");
+#else
     emit(MUSE_HATCH_EV_DONE, complete ? nullptr : "REPLY INCOMPLETE");
+#endif
     turn_finish();
 }
 
@@ -2108,6 +2125,13 @@ static void message_done(int i, const char *final_text)
         ESP_LOGI(TAG, "message %s done (%u chars)", m.id, (unsigned)n);
         return;
     }
+#if CONFIG_MUSE_FISH_TTS
+    /* The final row repairs missing deltas before any speech is queued. */
+    if (final_text && final_text[0]) {
+        m.len = 0;
+        append_text(m, final_text);
+    }
+#endif
     if (m.len && m.tts == TTS_NONE) {
         m.tts = TTS_QUEUED;
     }
@@ -2550,6 +2574,89 @@ static void on_chat_ack(stream_t *s)
 }
 
 /* ---- Turn: speech ---- */
+#if CONFIG_MUSE_FISH_TTS
+/* Bound each API request, without splitting UTF-8. Prefer a sentence boundary. */
+static size_t fish_part(const char *text)
+{
+    size_t len = strlen(text);
+    if (len <= 600) {
+        return len;
+    }
+    size_t n = whole_chars(text, 600);
+    for (size_t i = n; i > n / 2; i--) {
+        unsigned char c = text[i - 1];
+        if (c == '\n' || c == '.' || c == '!' || c == '?' ||
+            (i >= 3 && (!memcmp(text + i - 3, "。", 3) ||
+                        !memcmp(text + i - 3, "！", 3) || !memcmp(text + i - 3, "？", 3)))) {
+            return i;
+        }
+    }
+    return n;
+}
+
+static void fish_text_only(void)
+{
+    muse_fish_tts_cancel();
+    s_turn.fish_failed = true;
+    s_turn.silent = true;
+    s_turn.mp3_len = 0;
+    if (s_turn.fish_started_us) {
+        s_turn.fish_elapsed_us += now_us() - s_turn.fish_started_us;
+        s_turn.fish_started_us = 0;
+    }
+    msg_t &m = s_turn.msgs[s_turn.tts_msg];
+    m.pcm_start = s_turn.pcm_out;
+    m.pcm_frames = (uint32_t)(CAPTION_LEN(s_turn.texts + s_turn.tts_msg * TEXT_MAX) *
+                              MIC_RATE / TEXT_CHARS_PER_S);
+    ESP_LOGW(TAG, "Fish speech unavailable; keeping reply captions");
+}
+
+/* Only this task touches the decoder and reply PCM; the worker owns HTTPS. */
+static void poll_fish(void)
+{
+    if (s_turn.tts_msg < 0 || s_turn.silent || s_turn.mp3_ended) {
+        return;
+    }
+    size_t room = MP3_BUF - s_turn.mp3_len;
+    if (!room) {
+        return;   /* backpressure, never drop compressed frames */
+    }
+    size_t n = muse_fish_tts_read(s_turn.mp3 + s_turn.mp3_len, room);
+    s_turn.mp3_len += n;
+    if (n) {
+        mark(M_MP3);
+    }
+    muse_fish_state_t state = muse_fish_tts_state();
+    if (state != MUSE_FISH_DONE && state != MUSE_FISH_FAILED) {
+        return;
+    }
+    /* State publication may race the first read: drain again after terminal. */
+    room = MP3_BUF - s_turn.mp3_len;
+    if (!room) {
+        return;
+    }
+    n = muse_fish_tts_read(s_turn.mp3 + s_turn.mp3_len, room);
+    s_turn.mp3_len += n;
+    if (n) {
+        mark(M_MP3);
+        return;
+    }
+    if (state == MUSE_FISH_FAILED) {
+        fish_text_only();
+        return;
+    }
+    const char *text = s_turn.texts + s_turn.tts_msg * TEXT_MAX + s_turn.fish_next;
+    if (*text) {
+        size_t part = fish_part(text);
+        if (muse_fish_tts_start(text, part)) {
+            s_turn.fish_next += part;
+        }
+    } else {
+        s_turn.mp3_ended = true;
+    }
+}
+#endif
+
 
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 static bool has_reply_text(void)
@@ -2594,21 +2701,36 @@ static void start_tts(void)
         if (m.tts != TTS_QUEUED) {
             continue;
         }
-        /*
-         * Replies are text, shown at reading pace: silence in place of speech
-         * paces the captions and ends the turn. To speak them instead, send
-         * the message's text (s_turn.texts + i * TEXT_MAX, if texts was
-         * allocated; up to TEXT_MAX - 1 bytes) to a TTS API of your choice and
-         * play the MP3 it returns. In place of the silence below: keep
-         * m.tts = TTS_ACTIVE and s_turn.tts_msg = i, set s_turn.silent = false,
-         * m.pcm_start = s_turn.pcm_out, m.pcm_frames = 0, s_turn.mp3_len = 0,
-         * s_turn.mp3_ended = false, s_turn.kbps = 0, s_turn.down_rate = 0 and
-         * mp3dec_init(&s_turn.dec). Then, on this task, pass the MP3 to
-         * tts_data() as it arrives (it buffers up to MP3_BUF and drops the
-         * rest, so hold off while it's full) and set s_turn.mp3_ended at the
-         * end. decode() plays it at the speaker's volume, captions following,
-         * and finishes the message once it's drained.
-         */
+#if CONFIG_MUSE_FISH_TTS
+        if (s_turn.texts && muse_fish_tts_configured()) {
+            const char *text = s_turn.texts + i * TEXT_MAX;
+            size_t part = fish_part(text);
+            if (part && !muse_fish_tts_start(text, part)) {
+                return;   /* a cancelled request is still closing, never block the session */
+            }
+            m.pcm_start = s_turn.pcm_out;
+            m.pcm_frames = 0;
+            m.tts = TTS_ACTIVE;
+            s_turn.tts_msg = i;
+            s_turn.silent = false;
+            s_turn.mp3_len = 0;
+            s_turn.mp3_ended = !part;
+            s_turn.kbps = s_turn.down_rate = 0;
+            s_turn.fish_next = part;
+            s_turn.fish_buffered = false;
+            s_turn.fish_started_us = now_us();
+            mp3dec_init(&s_turn.dec);
+            if (strlen(text) < m.len) {
+                s_turn.fish_failed = true;
+                ESP_LOGW(TAG, "reply exceeds speech text capacity");
+            }
+            mark(M_TTS);
+            show_reply_start(m);
+            return;
+        }
+        s_turn.fish_failed = true;
+        ESP_LOGW(TAG, "Fish TTS not configured or unavailable; text only");
+#endif
         m.pcm_start = s_turn.pcm_out;
         /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
          * was kept at reading pace, not stretched over the whole reply's time
@@ -2711,6 +2833,14 @@ static void decode(void)
         pace_silently();
         return;
     }
+#if CONFIG_MUSE_FISH_TTS
+    if (!s_turn.fish_buffered) {
+        if (!s_turn.mp3_ended && s_turn.mp3_len < 16 * 1024) {
+            return;
+        }
+        s_turn.fish_buffered = true;
+    }
+#endif
     /*
      * minimp3 only takes a frame once it can see the next one's header. Given
      * less, it resets and says to skip all of it, which drops speech and clicks.
@@ -2754,6 +2884,11 @@ static void decode(void)
         memmove(s_turn.mp3, s_turn.mp3 + off, s_turn.mp3_len - off);
         s_turn.mp3_len -= off;
     }
+#if CONFIG_MUSE_FISH_TTS
+    if (s_turn.mp3_len <= MP3_HOLD && !s_turn.mp3_ended) {
+        s_turn.fish_buffered = false;   /* rebuffer after a slow network segment */
+    }
+#endif
     msg_t &m = s_turn.msgs[s_turn.tts_msg];
     if (s_turn.mp3_ended && s_turn.kbps > 0) {
         /* All of it is here: what's decoded plus what the bitrate says the rest holds. */
@@ -2761,6 +2896,14 @@ static void decode(void)
         m.pcm_frames = s_turn.pcm_out - m.pcm_start + rest;
     }
     if (s_turn.mp3_ended && !s_turn.mp3_len) {
+#if CONFIG_MUSE_FISH_TTS
+        if (!s_turn.kbps) {
+            fish_text_only();   /* HTTP success is not proof of decodable speech */
+            return;
+        }
+        s_turn.fish_elapsed_us += now_us() - s_turn.fish_started_us;
+        s_turn.fish_started_us = 0;
+#endif
         m.pcm_end = s_turn.pcm_out;
         m.pcm_frames = s_turn.pcm_out - m.pcm_start;
         m.tts = TTS_FINISHED;
@@ -2787,7 +2930,15 @@ static void check_turn(void)
             break;
         }
     }
-    if (t - s_turn.start_us > (text ? TEXT_TURN_CAP_US : TURN_CAP_US)) {
+    int64_t elapsed = t - s_turn.start_us;
+#if CONFIG_MUSE_FISH_TTS
+    /* Keep the original reply deadline, but do not cut off a long spoken reply. */
+    elapsed -= s_turn.fish_elapsed_us;
+    if (s_turn.fish_started_us) {
+        elapsed -= t - s_turn.fish_started_us;
+    }
+#endif
+    if (elapsed > (text ? TEXT_TURN_CAP_US : TURN_CAP_US)) {
         ESP_LOGW(TAG, "turn hit the time cap");
         /* A voice turn that waited out the cap on a busy agent got no reply at all. */
         if (!text && !s_turn.nmsgs) {
@@ -3302,6 +3453,9 @@ static void hatch_task(void *arg)
         }
         if (s_turn.phase == P_WAIT_REPLY) {
             start_tts();
+#if CONFIG_MUSE_FISH_TTS
+            poll_fish();
+#endif
             decode();
         }
         if (!s_connected) {
@@ -3397,6 +3551,9 @@ extern "C" void muse_hatch_start(void)
         if (!s.line) lines = false;
     }
     s_turn.tts_msg = -1;
+#if CONFIG_MUSE_FISH_TTS
+    muse_fish_tts_init();
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE
     muse_voice_call_init();   /* calls stay unavailable if it fails; notes still work */
 #endif

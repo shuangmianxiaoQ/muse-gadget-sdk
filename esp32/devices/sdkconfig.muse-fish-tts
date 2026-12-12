@@ -1,0 +1,5 @@
+# Local Fish TTS development profile; load after the board overlay.
+# Credentials are provisioned separately into fish_tts/key in NVS, never built in.
+CONFIG_MUSE_FISH_TTS=y
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y

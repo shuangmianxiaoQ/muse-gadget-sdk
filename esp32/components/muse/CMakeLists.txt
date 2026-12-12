@@ -377,6 +377,10 @@ elseif(CONFIG_HOMEHUB_VOICE)
     endif()
 endif()
 
+if(CONFIG_MUSE_FISH_TTS)
+    list(APPEND srcs "muse_fish_tts.c")
+endif()
+
 set(muse_priv_requires
     muse_restart secure_random
     esp_timer esp_driver_usb_serial_jtag esp_psram nvs_flash esp_pm esp_event esp_netif

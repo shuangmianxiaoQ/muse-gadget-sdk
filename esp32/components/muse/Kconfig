@@ -823,6 +823,28 @@ menu "Muse"
             A second of a note takes about 31 KB, so the longest, 15
             seconds, takes 469 KB.
 
+    config MUSE_FISH_TTS
+        bool "Fish Audio reply speech (local development)"
+        depends on MUSE_HATCH && SPIRAM && MBEDTLS_EXTERNAL_MEM_ALLOC
+        depends on MBEDTLS_CERTIFICATE_BUNDLE && ESP_HTTP_CLIENT_ENABLE_HTTPS
+        default n
+        help
+            Opt in to sending reply text to the external Fish Audio service
+            over verified HTTPS for speech. This discloses that text and your
+            device's network address to Fish Audio; its terms and privacy
+            policy apply. Leave this off unless you intend to use that service.
+
+            Uses only model s2.1-pro-free and voice/reference
+            fe50cdf3040449298470d58ff0991e1d, with MP3 at 32000 Hz / 64 kbps.
+            There is no paid-model fallback, request retry or audio cache.
+            Provision the API key at runtime through the local console; it is
+            stored only in the fish_tts/key NVS entry, never sdkconfig or the
+            firmware image. Clearing it leaves other credentials unchanged.
+
+            Needs PSRAM for a 16 KiB HTTPS worker stack and a 32 KiB stream,
+            plus external-memory TLS allocation and the certificate bundle.
+            Allocation failure does not fall back to large internal buffers.
+
     config MUSE_REALTIME_VOICE
         bool "Live voice calls with Muse (experimental)"
         depends on (MUSE_HATCH || HOMEHUB_VOICE) && SPIRAM

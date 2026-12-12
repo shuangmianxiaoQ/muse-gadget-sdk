@@ -49,6 +49,9 @@
 #include "esp_timer.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#if CONFIG_MUSE_FISH_TTS
+#include "muse_fish_tts.h"
+#endif
 #if CONFIG_PM_ENABLE
 #include "esp_pm.h"
 #include "esp_sleep.h"
@@ -1835,6 +1838,11 @@ static bool read_line(char *buf, size_t cap)
         if (c == '\r') {
             continue;
         }
+#if CONFIG_MUSE_FISH_TTS
+        if (c == '\0' && len >= 8 && !memcmp(buf, "fish_key", 8)) {
+            whole = false;
+        }
+#endif
         if (len < cap - 1) {
             buf[len++] = (char)c;
         } else {
@@ -2063,6 +2071,21 @@ static void x25519_selftest_task(void *arg)
 
 static bool console_command(char *line, bool whole)
 {
+#if CONFIG_MUSE_FISH_TTS
+    /* Consume even malformed/overlong Fish commands before any hook or setup
+     * fallback can echo them. serial_task has an internal-RAM task stack. */
+    if (!strncmp(line, "fish_key", 8)) {
+        bool ok = whole && line[8] == '=' &&
+                  muse_fish_tts_set_key(line + 9) == ESP_OK;
+        volatile char *secret = line;
+        for (size_t i = 0; i < SERIAL_LINE; ++i) {
+            secret[i] = 0;
+        }
+        printf("@fish_key %s\n", ok ? "ok" : "error");
+        fflush(stdout);
+        return true;
+    }
+#endif
 #if CONFIG_MUSE_HATCH
     if (whole && muse_options_console(line)) {
         muse_state_poke();
